@@ -645,7 +645,7 @@ int exofs_set_link(struct inode *dir,
              de->name_len, de->name, le64_to_cpu(de->inode_no), de->file_type);
 
     // Write modified directory back to storage
-    err = exofs_set_obj_data(&obj, buf, (unsigned)buf_len);
+    err = exofs_set_obj_data(dir, &obj, buf, (unsigned)buf_len);
     if (err) {
         EXOFS_ERR("exofs_set_link: exofs_set_obj_data failed err=%d\n", err);
         return err;
@@ -830,7 +830,7 @@ write_back:
 	/* Persist directory data; helper updates attribute size */
 	new_len = buf_len;
 	EXOFS_ERR("exofs_add_link: writing back new_len=%zu\n", new_len);
-	err = exofs_set_obj_data(&obj, buf, (unsigned)new_len);
+	err = exofs_set_obj_data(dir, &obj, buf, (unsigned)new_len);
 	EXOFS_ERR("exofs_add_link: exofs_set_obj_data -> %d\n", err);
 	if (err)
 		goto out_free;
@@ -883,7 +883,7 @@ int exofs_delete_entry(struct exofs_dir_entry *dir,
     dir->inode_no = 0;
 
     // Write modified directory back to storage
-    err = exofs_set_obj_data(&obj, buf, (unsigned)buf_len);
+    err = exofs_set_obj_data(inode, &obj, buf, (unsigned)buf_len);
     if (err) {
         EXOFS_ERR("exofs_delete_entry: exofs_set_obj_data failed err=%d\n", err);
         return err;
@@ -949,7 +949,7 @@ int exofs_make_empty(struct inode *inode, struct inode *parent)
               le16_to_cpu(de->rec_len));
 
     // Write the directory data to NVMe KV
-    err = exofs_set_obj_data(&obj, buf, chunk_size);
+    err = exofs_set_obj_data(inode, &obj, buf, chunk_size);
     if (err) {
         EXOFS_ERR("exofs_make_empty: exofs_set_obj_data failed err=%d\n", err);
         goto fail;

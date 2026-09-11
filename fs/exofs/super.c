@@ -406,22 +406,35 @@ int exofs_set_obj_attribute(struct osd_obj_id *obj, void *p, unsigned length) {
 	return nvme_kv_write(obj->id, true, p, length);
 }
 
-// get the inode attribute update size and write the data back with the new size
-int exofs_set_obj_data(struct osd_obj_id *obj, void *p, unsigned length) {
-	int ret;
+/*
+ * Rewrite an object's data and its recorded size.
+ *
+ * The attribute is rewritten along with the data, so every field it carries has
+ * to be supplied. They all live on the in-memory inode, so it is built from
+ * there rather than read back from the device. A caller without an inode still
+ * has to read it, and then has to probe that the attribute exists at all.
+ */
+int exofs_set_obj_data(struct inode *inode, struct osd_obj_id *obj, void *p,
+		       unsigned length) {
 	struct exofs_fcb fcb;
+	int ret;
 
 	EXOFS_ERR("exofs_set_obj_data: obj.id=%llx data size=%d\n", obj->id, length);
-	if (nvme_obj_exists(obj->id | NVME_ATTR_KEY_HIGH) != 0) {
-		return -ENOENT;
-	}
 
-	ret = exofs_get_obj_atribiute(obj, &fcb);
-	if (ret) {
-		EXOFS_ERR("exofs_get_obj_atribiute failed err=%d\n", ret);
-		return ret;
+	if (inode) {
+		exofs_fcb_from_inode(inode, &fcb);
+	} else {
+		if (nvme_obj_exists(obj->id | NVME_ATTR_KEY_HIGH) != 0) {
+			return -ENOENT;
+		}
+
+		ret = exofs_get_obj_atribiute(obj, &fcb);
+		if (ret) {
+			EXOFS_ERR("exofs_get_obj_atribiute failed err=%d\n", ret);
+			return ret;
+		}
 	}
-	fcb.i_size = length;
+	fcb.i_size = cpu_to_le64(length);
 
 	// delete the object attribute and data
 	ret = exofs_delete_obj(obj);
