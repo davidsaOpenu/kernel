@@ -534,7 +534,7 @@ int exofs_sbi_write_stats(struct exofs_sb_info *sbi)
 	data.s_version = EXOFS_FSCB_VER;
 	data.s_dev_table_count = sbi->oc.numdevs;
 
-	nvme_delete(EXOFS_SUPER_ID);
+	/* A store replaces the object in place; no need to remove it first. */
 	return nvme_kv_write(EXOFS_SUPER_ID, false, &data, sizeof(data));
 }
 
