@@ -436,12 +436,17 @@ int exofs_set_obj_data(struct inode *inode, struct osd_obj_id *obj, void *p,
 	}
 	fcb.i_size = cpu_to_le64(length);
 
-	// delete the object attribute and data
-	ret = exofs_delete_obj(obj);
-	if (ret) {
-		EXOFS_ERR("exofs_delete_obj failed.\n");
-		return ret;
-	}
+	/*
+	 * No delete first. nvme_ftl_write() only creates the object when
+	 * lookup_object() does not already find it, so a store over an existing
+	 * object goes straight to FTL_OBJ_WRITE(), which replaces the pages it
+	 * covers. Removing and recreating cost two delete commands per call and
+	 * bought nothing.
+	 *
+	 * A store shorter than the object leaves the old tail behind, which is
+	 * harmless: reads are clamped to the i_size recorded in the attribute
+	 * written just below.
+	 */
 
 	/* Write data into the data key, then update attributes (size) */
 	ret = nvme_kv_write(obj->id, false, p, length);
