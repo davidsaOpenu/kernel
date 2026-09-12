@@ -914,8 +914,12 @@ int exofs_write_begin(struct file *file, struct address_space *mapping,
     /* For partial writes, we need to read existing data */
     loff_t i_size = i_size_read(inode);
 
-    /* If writing beyond current file size, just zero the page */
-    if (pos >= i_size) {
+    /*
+     * Skip the read only when the whole page lies past EOF. Testing pos here
+     * zeroed the bytes below it as well, so appending to a file whose page was
+     * not in the cache destroyed the data already in that page.
+     */
+    if (((loff_t)index << PAGE_SHIFT) >= i_size) {
         zero_user(page, 0, PAGE_SIZE);
         SetPageUptodate(page);
         return 0;
