@@ -234,6 +234,20 @@ extern int nvme_submit_key_value_cmd(const char *dev,
 	u8 opcode, u64 key_low, u64 key_high, u8 key_length,
 	u32 offset, void *buffer, unsigned *bufflen);
 
+/*
+ * nvme_submit_key_value_cmd() reports failure as the NVMe status code, which is
+ * positive. Everything in exofs hands the result of these helpers straight back
+ * to the VFS, where a positive return from ->readpage() is read as a byte count:
+ * the read looks like it made progress without advancing the iterator, and the
+ * reader spins forever. (Observed as an unkillable md5sum, 0x287 per iteration,
+ * when a file's data object was missing.) Translate at the boundary; the status
+ * itself is already on the console from the driver.
+ */
+static int exofs_kv_errno(int ret)
+{
+	return ret > 0 ? -EIO : ret;
+}
+
 /* Attribute-aware NVMe KV helpers */
 static int nvme_kv_read(uint64_t key, bool is_attrib,
 			 void **buffer, uint32_t *length)
@@ -253,9 +267,10 @@ static int nvme_kv_read(uint64_t key, bool is_attrib,
 		return -ENOMEM;
 
 	EXOFS_DBGMSG("nvme_kv_read: key=%llx, is_attrib=%d, length=%d\n", key, is_attrib, *length);
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_retrieve,
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_retrieve,
 		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN, 0,
-		(void *)(uintptr_t)*buffer, length);
+		(void *)(uintptr_t)*buffer, length));
 
 	/* *length holds the transferred size only on a successful retrieve */
 	EXOFS_KV_TRACE("retrieve", key, is_attrib, requested,
@@ -286,9 +301,10 @@ static int nvme_kv_write(uint64_t key, bool is_attrib,
 		memcpy(data, buffer, length);
 	}
 
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_store,
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_store,
 		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN,
-		offset, (void *)(uintptr_t)data, &length);
+		offset, (void *)(uintptr_t)data, &length));
 
 	EXOFS_KV_TRACE("store", key, is_attrib, requested, length, ret);
 
@@ -302,8 +318,9 @@ static int nvme_delete(uint64_t key)
 	char data[10] = {0};
 	uint32_t length = 0;
 	
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_delete,
-		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length);
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_delete,
+		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length));
 
 	EXOFS_KV_TRACE("delete", key, false, 0, 0, ret);
 
@@ -317,8 +334,9 @@ static int nvme_obj_exists(uint64_t key)
 	char data[10] = {0};
 	uint32_t length = 0;
 
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_exist,
-		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length);
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_exist,
+		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length));
 
 	EXOFS_KV_TRACE("exist", key, false, 0, length, ret);
 
@@ -331,7 +349,7 @@ static int exofs_read_kern(struct osd_obj_id *obj, void **p, unsigned length)
 	int r = nvme_kv_read(obj->id, false, p, &length);
 	if (r) {
 		EXOFS_DBGMSG("%s: nvme_read failed.\n", __func__);
-		return -1;
+		return r;
 	}
 	return 0;
 }
