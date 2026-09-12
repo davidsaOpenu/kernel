@@ -189,6 +189,8 @@ extern int exofs_set_obj_attribute(struct osd_obj_id *obj, void *p, unsigned len
 extern int exofs_set_obj_data(struct inode *inode, struct osd_obj_id *obj,
 			      void *p, unsigned length);
 extern int exofs_get_obj_data(struct osd_obj_id *obj, void **p, unsigned length);
+extern int exofs_write_obj_range(struct osd_obj_id *obj, const void *buf,
+				 loff_t offset, unsigned length);
 extern int exofs_delete_obj(struct osd_obj_id *obj);
 
 extern struct inode *exofs_iget(struct super_block *, unsigned long);

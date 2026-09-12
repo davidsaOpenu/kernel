@@ -983,37 +983,84 @@ static int exofs_write_begin_export(struct file *file,
 				 fsdata);
 }
 
+/*
+ * Commit the bytes just copied, at their offset in the object, and leave the
+ * page clean.
+ *
+ * exofs is write-through: there is no writeback to hand dirty pages to, so
+ * dirtying them here only accumulated work nobody would ever do, and a writer
+ * that reached the dirty threshold stalled forever in balance_dirty_pages().
+ * Committing here is what the stub exofs_writepages() has always claimed
+ * happens, and with the store honouring an offset it costs one command for the
+ * range rather than a rewrite of the whole object.
+ */
 static int exofs_write_end(struct file *file, struct address_space *mapping,
                            loff_t pos, unsigned len, unsigned copied,
                            struct page *page, void *fsdata)
 {
     struct inode *inode = mapping->host;
+    struct exofs_i_info *oi = exofs_i(inode);
+    struct osd_obj_id obj;
+    loff_t last_pos = pos + copied;
+    int ret = 0;
 
     EXOFS_ERR("exofs_write_end: called pos=%lld len=%u copied=%u\n", pos, len, copied);
 
-    /* Update page status */
-    if (copied == len) {
+    if (copied) {
+        void *kaddr;
+
+        obj.partition = oi->one_comp.obj.partition;
+        obj.id = exofs_oi_objno(oi);
+
+        /* kmap(), not kmap_atomic(): the store sleeps. */
+        kaddr = kmap(page);
+        ret = exofs_write_obj_range(&obj, kaddr + offset_in_page(pos),
+                                    pos, copied);
+        kunmap(page);
+
+        if (ret) {
+            EXOFS_ERR("exofs_write_end: store failed ino=0x%lx pos=%lld ret=%d\n",
+                      inode->i_ino, pos, ret);
+            mapping_set_error(mapping, ret);
+            /*
+             * The bytes the caller copied are in the page but not on the
+             * device, and nothing will retry them: the page is never dirtied.
+             * Drop the up-to-date state so the next reader goes back to the
+             * device instead of seeing a write that did not happen.
+             */
+            ClearPageUptodate(page);
+            goto out;
+        }
+    }
+
+    if (copied == len)
         SetPageUptodate(page);
-    }
 
-    /* Mark page dirty - will be flushed later by writepage/writepages */
-    set_page_dirty(page);
+    /* Deliberately not set_page_dirty(): the data is already on the device. */
 
-    /* Update inode size if we extended the file */
-    loff_t last_pos = pos + copied;
-    if (last_pos > i_size_read(inode)) {
+    if (last_pos > i_size_read(inode))
         i_size_write(inode, last_pos);
+
+    inode->i_mtime = inode->i_ctime = current_time(inode);
+
+    /*
+     * Persist the size and timestamps. The data is already on the device, so a
+     * failure here must not fail the copy the caller has already made: record it
+     * on the mapping for fsync() to report, and leave the inode dirty so
+     * writeback retries the attribute.
+     */
+    ret = exofs_update_inode(inode, 1);
+    if (ret) {
+        mapping_set_error(mapping, ret);
         mark_inode_dirty(inode);
+        ret = 0;
     }
 
-    /* Update timestamps */
-    inode->i_mtime = inode->i_ctime = current_time(inode);
-    mark_inode_dirty(inode);
-
+out:
     unlock_page(page);
     put_page(page);
 
-    return copied;
+    return ret ? ret : copied;
 }
 
 static int exofs_releasepage(struct page *page, gfp_t gfp)
