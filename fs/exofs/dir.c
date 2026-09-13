@@ -35,6 +35,100 @@
 #include <linux/pagemap.h>
 #include "exofs.h"
 
+/*
+ * Directory contents through the page cache.
+ *
+ * Every scan below wants the whole directory object as one flat buffer, and
+ * every scan used to fetch it from the device: the lookup, the readdir that
+ * follows it and the add_link after that each paid their own whole-object
+ * retrieve of the same unchanged bytes. Stage the object in the directory
+ * inode's page cache instead -- exofs already registers ->readpage for
+ * directories -- and a repeat scan costs a memcpy.
+ *
+ * The page cache is used rather than a buffer hung off the inode because it is
+ * already sized, evicted and accounted by the kernel. exofs owns only the
+ * coherence, and only because the write path does not go through the mapping:
+ * exofs_dir_write() puts the bytes it just stored into the same pages, so a
+ * read-modify-write chain stays warm instead of invalidating itself, and any
+ * store that fails drops them so the next reader goes back to the device.
+ *
+ * Callers still receive a private kmalloc'd copy and still kfree() it, so the
+ * scanning code is untouched.
+ */
+static int exofs_dir_read(struct inode *dir, void **bufp, size_t len)
+{
+	struct address_space *mapping = dir->i_mapping;
+	unsigned long n, npages = DIV_ROUND_UP(len, PAGE_SIZE);
+	char *buf;
+
+	buf = kmalloc(len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	for (n = 0; n < npages; n++) {
+		size_t chunk = min_t(size_t, len - (n << PAGE_SHIFT), PAGE_SIZE);
+		struct page *page = read_mapping_page(mapping, n, NULL);
+		void *kaddr;
+
+		if (IS_ERR(page)) {
+			kfree(buf);
+			return PTR_ERR(page);
+		}
+
+		kaddr = kmap_atomic(page);
+		memcpy(buf + (n << PAGE_SHIFT), kaddr, chunk);
+		kunmap_atomic(kaddr);
+		put_page(page);
+	}
+
+	*bufp = buf;
+	return 0;
+}
+
+/* Store the directory object, and leave the staged pages holding what it now
+ * contains. Called with the directory's i_rwsem held for write, as every
+ * modifying directory operation is. */
+static int exofs_dir_write(struct inode *dir, struct osd_obj_id *obj,
+			   void *buf, size_t len)
+{
+	struct address_space *mapping = dir->i_mapping;
+	unsigned long n, npages = DIV_ROUND_UP(len, PAGE_SIZE);
+	int err;
+
+	err = exofs_set_obj_data(dir, obj, buf, (unsigned)len);
+	if (err) {
+		/* The device and the staged copy may now disagree. */
+		invalidate_inode_pages2(mapping);
+		return err;
+	}
+
+	for (n = 0; n < npages; n++) {
+		size_t chunk = min_t(size_t, len - (n << PAGE_SHIFT), PAGE_SIZE);
+		struct page *page = grab_cache_page(mapping, n);
+		void *kaddr;
+
+		if (!page) {
+			/* The store succeeded; only the staging is cold. */
+			invalidate_inode_pages2(mapping);
+			return 0;
+		}
+
+		kaddr = kmap_atomic(page);
+		memcpy(kaddr, (char *)buf + (n << PAGE_SHIFT), chunk);
+		if (chunk < PAGE_SIZE)
+			memset((char *)kaddr + chunk, 0, PAGE_SIZE - chunk);
+		kunmap_atomic(kaddr);
+
+		SetPageUptodate(page);
+		unlock_page(page);
+		put_page(page);
+	}
+
+	/* A directory that shrank must not keep pages past its new end. */
+	truncate_inode_pages(mapping, (loff_t)npages << PAGE_SHIFT);
+	return 0;
+}
+
 static inline unsigned exofs_chunk_size(struct inode *inode)
 {
 	return inode->i_sb->s_blocksize;
@@ -254,10 +348,10 @@ static int exofs_readdir(struct file *file, struct dir_context *ctx)
 	EXOFS_ERR("exofs_readdir: current dir size=%zu\n", buf_len);
 
     if (buf_len) {
-		err = exofs_get_obj_data(&obj, (void**)(&buf), (unsigned)buf_len);
-		EXOFS_ERR("exofs_readdir: exofs_get_obj_data(len=%zu) -> %d buf=%p\n", buf_len, err, buf);
+		err = exofs_dir_read(inode, (void**)(&buf), buf_len);
+		EXOFS_ERR("exofs_readdir: exofs_dir_read(len=%zu) -> %d buf=%p\n", buf_len, err, buf);
 		if (err) {
-			EXOFS_ERR("exofs_readdir: exofs_get_obj_data failed err=%d\n", err);
+			EXOFS_ERR("exofs_readdir: exofs_dir_read failed err=%d\n", err);
 			return err;
 		}
 	}
@@ -378,9 +472,9 @@ struct exofs_dir_entry *exofs_find_entry(struct inode *dir,
     }
 
     // Read entire directory data
-    err = exofs_get_obj_data(&obj, (void**)(&buf), (unsigned)buf_len);
+    err = exofs_dir_read(dir, (void**)(&buf), buf_len);
     if (err) {
-        EXOFS_ERR("exofs_find_entry: exofs_get_obj_data failed err=%d\n", err);
+        EXOFS_ERR("exofs_find_entry: exofs_dir_read failed err=%d\n", err);
         return NULL;
     }
 
@@ -460,9 +554,9 @@ struct exofs_dir_entry *exofs_dotdot(struct inode *dir,
     }
 
     // Read directory data
-    err = exofs_get_obj_data(&obj, (void**)(&buf), (unsigned)buf_len);
+    err = exofs_dir_read(dir, (void**)(&buf), buf_len);
     if (err) {
-        EXOFS_ERR("exofs_dotdot: exofs_get_obj_data failed err=%d\n", err);
+        EXOFS_ERR("exofs_dotdot: exofs_dir_read failed err=%d\n", err);
         return NULL;
     }
 
@@ -548,7 +642,7 @@ static ino_t exofs_inode_by_name_nvme(struct inode *dir, const unsigned char *na
 	size = (size_t)i_size_read(dir);
 	if (!size)
 		return 0;
-	if (exofs_get_obj_data(&obj, (void**)(&buf), (unsigned)size))
+	if (exofs_dir_read(dir, (void**)(&buf), size))
 		return 0;
 
 	while (off + EXOFS_DIR_REC_LEN(1) <= size) {
@@ -645,9 +739,9 @@ int exofs_set_link(struct inode *dir,
              de->name_len, de->name, le64_to_cpu(de->inode_no), de->file_type);
 
     // Write modified directory back to storage
-    err = exofs_set_obj_data(dir, &obj, buf, (unsigned)buf_len);
+    err = exofs_dir_write(dir, &obj, buf, buf_len);
     if (err) {
-        EXOFS_ERR("exofs_set_link: exofs_set_obj_data failed err=%d\n", err);
+        EXOFS_ERR("exofs_set_link: exofs_dir_write failed err=%d\n", err);
         return err;
     }
 
@@ -689,10 +783,10 @@ int exofs_add_link(struct dentry *dentry, struct inode *inode)
 	EXOFS_ERR("exofs_add_link: current dir size=%zu chunk_size=%u\n", buf_len, chunk_size);
 
 	if (buf_len) {
-		err = exofs_get_obj_data(&obj, (void**)(&buf), (unsigned)buf_len);
-		EXOFS_ERR("exofs_add_link: exofs_get_obj_data(len=%zu) -> %d buf=%p\n", buf_len, err, buf);
+		err = exofs_dir_read(dir, (void**)(&buf), buf_len);
+		EXOFS_ERR("exofs_add_link: exofs_dir_read(len=%zu) -> %d buf=%p\n", buf_len, err, buf);
 		if (err) {
-			EXOFS_ERR("exofs_add_link: exofs_get_obj_data failed err=%d\n", err);
+			EXOFS_ERR("exofs_add_link: exofs_dir_read failed err=%d\n", err);
 			return err;
 		}
 	} else {
@@ -830,14 +924,18 @@ write_back:
 	/* Persist directory data; helper updates attribute size */
 	new_len = buf_len;
 	EXOFS_ERR("exofs_add_link: writing back new_len=%zu\n", new_len);
-	err = exofs_set_obj_data(dir, &obj, buf, (unsigned)new_len);
-	EXOFS_ERR("exofs_add_link: exofs_set_obj_data -> %d\n", err);
+	err = exofs_dir_write(dir, &obj, buf, new_len);
+	EXOFS_ERR("exofs_add_link: exofs_dir_write -> %d\n", err);
 	if (err)
 		goto out_free;
 
-	/* Revalidate and update inode metadata */
+	/*
+	 * Bump the version so an open readdir revalidates its position. The
+	 * directory's pages are deliberately left alone: exofs_dir_write() has
+	 * just made them match what was stored, and throwing them away here sent
+	 * the next lookup straight back to the device.
+	 */
 	inode_inc_iversion(dir);
-	invalidate_inode_pages2(dir->i_mapping);
 	if (new_len > i_size_read(dir))
 		i_size_write(dir, new_len);
 	dir->i_mtime = dir->i_ctime = current_time(dir);
@@ -883,9 +981,9 @@ int exofs_delete_entry(struct exofs_dir_entry *dir,
     dir->inode_no = 0;
 
     // Write modified directory back to storage
-    err = exofs_set_obj_data(inode, &obj, buf, (unsigned)buf_len);
+    err = exofs_dir_write(inode, &obj, buf, buf_len);
     if (err) {
-        EXOFS_ERR("exofs_delete_entry: exofs_set_obj_data failed err=%d\n", err);
+        EXOFS_ERR("exofs_delete_entry: exofs_dir_write failed err=%d\n", err);
         return err;
     }
 
@@ -949,9 +1047,9 @@ int exofs_make_empty(struct inode *inode, struct inode *parent)
               le16_to_cpu(de->rec_len));
 
     // Write the directory data to NVMe KV
-    err = exofs_set_obj_data(inode, &obj, buf, chunk_size);
+    err = exofs_dir_write(inode, &obj, buf, chunk_size);
     if (err) {
-        EXOFS_ERR("exofs_make_empty: exofs_set_obj_data failed err=%d\n", err);
+        EXOFS_ERR("exofs_make_empty: exofs_dir_write failed err=%d\n", err);
         goto fail;
     }
 
@@ -992,9 +1090,9 @@ int exofs_empty_dir(struct inode *inode)
     }
 
     // Read directory data
-    err = exofs_get_obj_data(&obj, (void**)(&buf), (unsigned)buf_len);
+    err = exofs_dir_read(inode, (void**)(&buf), buf_len);
     if (err) {
-        EXOFS_ERR("exofs_empty_dir: exofs_get_obj_data failed err=%d\n", err);
+        EXOFS_ERR("exofs_empty_dir: exofs_dir_read failed err=%d\n", err);
         return 1;  // Treat error as empty
     }
 
