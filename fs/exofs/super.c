@@ -584,52 +584,25 @@ static const struct export_operations exofs_export_ops;
  */
 static int exofs_sync_fs(struct super_block *sb, int wait)
 {
-	struct exofs_sb_info *sbi;
-	struct exofs_fscb *fscb;
-	struct ore_comp one_comp;
-	struct ore_components oc;
-	struct ore_io_state *ios;
-	int ret = -ENOMEM;
+	struct exofs_sb_info *sbi = sb->s_fs_info;
+	int ret;
 
-	fscb = kmalloc(sizeof(*fscb), GFP_KERNEL);
-	if (unlikely(!fscb))
-		return -ENOMEM;
-
-	sbi = sb->s_fs_info;
-
-	/* NOTE: We no longer dirty the super_block anywhere in exofs. The
-	 * reason we write the fscb here on unmount is so we can stay backwards
-	 * compatible with fscb->s_version == 1. (What we are not compatible
-	 * with is if a new version FS crashed and then we try to mount an old
-	 * version). Otherwise the exofs_fscb is read-only from mkfs time. All
-	 * the writeable info is set in exofs_sbi_write_stats() above.
+	/*
+	 * Persist the counters through the Key-Value store, which is where
+	 * exofs_fill_super() reads the fscb back from.
+	 *
+	 * This used to write the fscb over ORE to the OSD target instead. Nothing
+	 * in this fork reads that copy, and the target rejected the write on every
+	 * call (ILLEGAL REQUEST, INVALID FIELD IN CDB). The rejection is not
+	 * harmless: under a workload that syncs repeatedly, the SCSI-OSD
+	 * initiator's error completion dereferenced a NULL sense buffer in
+	 * softirq and panicked the guest.
 	 */
-
-	exofs_init_comps(&oc, &one_comp, sbi, EXOFS_SUPER_ID);
-
-	ret = ore_get_io_state(&sbi->layout, &oc, &ios);
+	ret = exofs_sbi_write_stats(sbi);
 	if (unlikely(ret))
-		goto out;
+		EXOFS_ERR("%s: exofs_sbi_write_stats failed ret=%d\n", __func__, ret);
 
-	ios->length = offsetof(struct exofs_fscb, s_dev_table_oid);
-	memset(fscb, 0, ios->length);
-	fscb->s_nextid = cpu_to_le64(sbi->s_nextid);
-	fscb->s_numfiles = cpu_to_le64(sbi->s_numfiles);
-	fscb->s_magic = cpu_to_le16(sb->s_magic);
-	fscb->s_newfs = 0;
-	fscb->s_version = EXOFS_FSCB_VER;
-
-	ios->offset = 0;
-	ios->kern_buff = fscb;
-
-	ret = ore_write(ios);
-	if (unlikely(ret))
-		EXOFS_ERR("%s: ore_write failed.\n", __func__);
-
-out:
 	EXOFS_DBGMSG("s_nextid=0x%llx ret=%d\n", _LLU(sbi->s_nextid), ret);
-	ore_put_io_state(ios);
-	kfree(fscb);
 	return ret;
 }
 
