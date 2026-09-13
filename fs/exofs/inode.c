@@ -377,7 +377,6 @@ static int read_exec(struct page_collect *pcol)
 	struct exofs_i_info *oi = exofs_i(pcol->inode);
 	struct exofs_sb_info *sbi = pcol->sbi;
 	struct osd_obj_id obj;
-	struct exofs_fcb fcb;
 	void *buf = NULL;
 	u64 file_size;
 	u64 off;
@@ -393,15 +392,14 @@ static int read_exec(struct page_collect *pcol)
 	obj.partition = sbi->one_comp.obj.partition;
 	obj.id = exofs_oi_objno(oi);
 
-	/* Fetch current file size from attributes */
-	ret = exofs_get_obj_atribiute(&obj, &fcb);
-	if (ret) {
-		_unlock_pcol_pages(pcol, ret, READ);
-		pcol_free(pcol);
-		return ret;
-	}
-
-	file_size = le64_to_cpu(fcb.i_size);
+	/*
+	 * The size comes from the inode, not from a fresh read of the attribute
+	 * object. This is the read path's copy of the argument dir.c already
+	 * makes: i_size is what exofs_iget() filled from the stored fcb and what
+	 * every write path updates, so the attribute retrieve was one Key-Value
+	 * command per read to learn a number the caller was already holding.
+	 */
+	file_size = i_size_read(pcol->inode);
 	off = (u64)pcol->pg_first << PAGE_SHIFT;
 
 	/* If starting offset is beyond EOF, just finalize pages (already zeroed by caller for partials) */
