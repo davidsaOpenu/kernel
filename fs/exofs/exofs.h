@@ -86,6 +86,7 @@ struct exofs_sb_info {
 	struct exofs_sb_stats s_ess;		/* Written often, pre-allocate*/
 	int		s_timeout;		/* timeout for OSD operations */
 	uint64_t	s_nextid;		/* highest object ID used     */
+	bool		s_stats_dirty;		/* s_nextid/s_numfiles unwritten */
 	uint32_t	s_numfiles;		/* number of files on fs      */
 	spinlock_t	s_next_gen_lock;	/* spinlock for gen # update  */
 	u32		s_next_generation;	/* next gen # to use          */
@@ -189,6 +190,8 @@ extern int exofs_set_obj_attribute(struct osd_obj_id *obj, void *p, unsigned len
 extern int exofs_set_obj_data(struct inode *inode, struct osd_obj_id *obj,
 			      void *p, unsigned length);
 extern int exofs_get_obj_data(struct osd_obj_id *obj, void **p, unsigned length);
+extern int exofs_write_obj_range(struct osd_obj_id *obj, const void *buf,
+				 loff_t offset, unsigned length);
 extern int exofs_delete_obj(struct osd_obj_id *obj);
 
 extern struct inode *exofs_iget(struct super_block *, unsigned long);
@@ -214,6 +217,7 @@ int exofs_set_link(struct inode *dir, struct exofs_dir_entry *de,
 void exofs_make_credential(u8 cred_a[OSD_CAP_LEN],
 			   const struct osd_obj_id *obj);
 int exofs_sbi_write_stats(struct exofs_sb_info *sbi);
+void exofs_sbi_dirty_stats(struct exofs_sb_info *sbi);
 
 /* sys.c                 */
 int exofs_sysfs_init(void);
