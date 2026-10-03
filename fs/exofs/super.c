@@ -285,7 +285,7 @@ static int nvme_kv_read(uint64_t key, bool is_attrib,
 }
 
 static int nvme_kv_write(uint64_t key, bool is_attrib,
-		  const void *buffer, uint32_t length)
+		  const void *buffer, uint32_t offset, uint32_t length)
 {
 	void *data = NULL;
 	uint32_t requested = length;
@@ -303,8 +303,8 @@ static int nvme_kv_write(uint64_t key, bool is_attrib,
 
 	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
 		nvme_kv_store,
-		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN, 0,
-		(void *)(uintptr_t)data, &length));
+		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN,
+		offset, (void *)(uintptr_t)data, &length));
 
 	EXOFS_KV_TRACE("store", key, is_attrib, requested, length, ret);
 
@@ -392,6 +392,23 @@ int exofs_get_obj_data(struct osd_obj_id *obj, void **p, unsigned length)
 	return 0;
 }
 
+/*
+ * Store just the bytes a write touched, at their offset in the object, rather
+ * than replacing the whole object. Depends on the Key-Value store honouring the
+ * offset the command carries.
+ */
+int exofs_write_obj_range(struct osd_obj_id *obj, const void *buf,
+			  loff_t offset, unsigned length)
+{
+	if (!obj || (!buf && length))
+		return -EINVAL;
+	/* The command's offset field is 32 bits wide. */
+	if (offset < 0 || offset > U32_MAX - length)
+		return -EFBIG;
+
+	return nvme_kv_write(obj->id, false, buf, (uint32_t)offset, length);
+}
+
 int exofs_delete_obj(struct osd_obj_id *obj) {
 	if (!obj) {
 		EXOFS_ERR("obj is NULL.\n");
@@ -404,7 +421,7 @@ int exofs_delete_obj(struct osd_obj_id *obj) {
 
 int exofs_update_obj_attribute(struct osd_obj_id *obj, void *p, unsigned length) {
 	/* Write inode attributes into the attribute key (high bit key) */
-	return nvme_kv_write(obj->id, true, p, length);
+	return nvme_kv_write(obj->id, true, p, 0, length);
 }
 // set the attribute of the object
 // if the object exists, get the length of the data, malloc a buffer copy the new attribute and data to the buffer then delete the object and write the buffer back
@@ -421,7 +438,7 @@ int exofs_set_obj_attribute(struct osd_obj_id *obj, void *p, unsigned length) {
 
 	EXOFS_ERR("exofs_set_obj_attribute: obj.id=%llx write attribute size=%d\n", obj->id, length);
 	/* Always write attributes through attribute key */
-	return nvme_kv_write(obj->id, true, p, length);
+	return nvme_kv_write(obj->id, true, p, 0, length);
 }
 
 /*
@@ -467,13 +484,13 @@ int exofs_set_obj_data(struct inode *inode, struct osd_obj_id *obj, void *p,
 	 */
 
 	/* Write data into the data key, then update attributes (size) */
-	ret = nvme_kv_write(obj->id, false, p, length);
+	ret = nvme_kv_write(obj->id, false, p, 0, length);
 	if (ret) {
 		EXOFS_ERR("nvme_kv_write failed data err=%d\n", ret);
 		return ret;
 	}
 
-	return nvme_kv_write(obj->id, true, &fcb, EXOFS_INO_ATTR_SIZE);
+	return nvme_kv_write(obj->id, true, &fcb, 0, EXOFS_INO_ATTR_SIZE);
 }
 
 static const struct osd_attr g_attr_sb_stats = ATTR_DEF(
@@ -536,6 +553,26 @@ static void stats_done(struct ore_io_state *ios, void *p)
 }
 
 /* Asynchronously write the stats attribute */
+/*
+ * Record that the counters changed, without writing them.
+ *
+ * exofs_new_inode() called exofs_sbi_write_stats() on every file creation to
+ * persist s_nextid, which is a 40 byte object store per created inode. The
+ * counters are kept in memory and written once, when the filesystem is synced
+ * or unmounted -- which is also when a reader could next observe them, since
+ * mount is the only thing that reads them back.
+ *
+ * The trade is the usual one for a write-back cache: an unclean stop loses the
+ * counters since the last sync, so s_nextid can go backwards and a later mount
+ * may reuse object ids. That was already true of every id allocated after the
+ * last creation, and exofs has no journal; it is recorded here rather than
+ * papered over.
+ */
+void exofs_sbi_dirty_stats(struct exofs_sb_info *sbi)
+{
+	sbi->s_stats_dirty = true;
+}
+
 int exofs_sbi_write_stats(struct exofs_sb_info *sbi)
 {
 	int ret;
@@ -553,7 +590,7 @@ int exofs_sbi_write_stats(struct exofs_sb_info *sbi)
 	data.s_dev_table_count = sbi->oc.numdevs;
 
 	/* A store replaces the object in place; no need to remove it first. */
-	return nvme_kv_write(EXOFS_SUPER_ID, false, &data, sizeof(data));
+	return nvme_kv_write(EXOFS_SUPER_ID, false, &data, 0, sizeof(data));
 }
 
 /******************************************************************************
@@ -581,9 +618,14 @@ static int exofs_sync_fs(struct super_block *sb, int wait)
 	 * initiator's error completion dereferenced a NULL sense buffer in
 	 * softirq and panicked the guest.
 	 */
+	if (!sbi->s_stats_dirty)
+		return 0;
+
 	ret = exofs_sbi_write_stats(sbi);
 	if (unlikely(ret))
 		EXOFS_ERR("%s: exofs_sbi_write_stats failed ret=%d\n", __func__, ret);
+	else
+		sbi->s_stats_dirty = false;
 
 	EXOFS_DBGMSG("s_nextid=0x%llx ret=%d\n", _LLU(sbi->s_nextid), ret);
 	return ret;
