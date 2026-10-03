@@ -306,6 +306,41 @@ static int _maybe_not_all_in_one_io(struct ore_io_state *ios,
 }
 
 /*
+ * Fill an on-disk attribute block from the in-memory inode.
+ *
+ * The inode holds every field the attribute carries, so it is the single source
+ * of truth and no copy of the stored block has to be kept anywhere.
+ */
+void exofs_fcb_from_inode(struct inode *inode, struct exofs_fcb *fcb)
+{
+	struct exofs_i_info *oi = exofs_i(inode);
+
+	memset(fcb, 0, sizeof(*fcb));
+	fcb->i_mode = cpu_to_le16(inode->i_mode);
+	fcb->i_uid = cpu_to_le32(i_uid_read(inode));
+	fcb->i_gid = cpu_to_le32(i_gid_read(inode));
+	fcb->i_links_count = cpu_to_le16(inode->i_nlink);
+	fcb->i_ctime = cpu_to_le32(inode->i_ctime.tv_sec);
+	fcb->i_atime = cpu_to_le32(inode->i_atime.tv_sec);
+	fcb->i_mtime = cpu_to_le32(inode->i_mtime.tv_sec);
+	fcb->i_size = cpu_to_le64(i_size_read(inode));
+	fcb->i_generation = cpu_to_le32(inode->i_generation);
+
+	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode)) {
+		if (old_valid_dev(inode->i_rdev)) {
+			fcb->i_data[0] = cpu_to_le32(old_encode_dev(inode->i_rdev));
+			fcb->i_data[1] = 0;
+		} else {
+			fcb->i_data[0] = 0;
+			fcb->i_data[1] = cpu_to_le32(new_encode_dev(inode->i_rdev));
+			fcb->i_data[2] = 0;
+		}
+	} else {
+		memcpy(fcb->i_data, oi->i_data, sizeof(fcb->i_data));
+	}
+}
+
+/*
  * Write the inode to the OSD.  Just fill up the struct, and set the attribute
  * synchronously or asynchronously depending on the do_sync flag.
  */
@@ -317,33 +352,10 @@ static int _maybe_not_all_in_one_io(struct ore_io_state *ios,
 	 struct exofs_fcb fcb;
 	 struct osd_obj_id obj;
 	 int ret;
- 
-	 /* Build FCB from in-memory inode */
-	 memset(&fcb, 0, sizeof(fcb));
-	 fcb.i_mode = cpu_to_le16(inode->i_mode);
-	 fcb.i_uid = cpu_to_le32(i_uid_read(inode));
-	 fcb.i_gid = cpu_to_le32(i_gid_read(inode));
-	 fcb.i_links_count = cpu_to_le16(inode->i_nlink);
-	 fcb.i_ctime = cpu_to_le32(inode->i_ctime.tv_sec);
-	 fcb.i_atime = cpu_to_le32(inode->i_atime.tv_sec);
-	 fcb.i_mtime = cpu_to_le32(inode->i_mtime.tv_sec);
+
+	 exofs_fcb_from_inode(inode, &fcb);
 	 oi->i_commit_size = i_size_read(inode);
-	 fcb.i_size = cpu_to_le64(oi->i_commit_size);
-	 fcb.i_generation = cpu_to_le32(inode->i_generation);
- 
-	 if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode)) {
-		 if (old_valid_dev(inode->i_rdev)) {
-			 fcb.i_data[0] = cpu_to_le32(old_encode_dev(inode->i_rdev));
-			 fcb.i_data[1] = 0;
-		 } else {
-			 fcb.i_data[0] = 0;
-			 fcb.i_data[1] = cpu_to_le32(new_encode_dev(inode->i_rdev));
-			 fcb.i_data[2] = 0;
-		 }
-	 } else {
-		 memcpy(fcb.i_data, oi->i_data, sizeof(fcb.i_data));
-	 }
- 
+
 	 /* Object identifier for this inode */
 	 obj.id = inode->i_ino;
 	 obj.partition = sbi->one_comp.obj.partition;
@@ -356,7 +368,7 @@ static int _maybe_not_all_in_one_io(struct ore_io_state *ios,
 	 if (ret)
 		 EXOFS_ERR("exofs_update_inode: exofs_set_obj_attribute failed ino=%lx ret=%d\n",
 				 inode->i_ino, ret);
- 
+
 	 return ret;
 } 
 
@@ -365,7 +377,6 @@ static int read_exec(struct page_collect *pcol)
 	struct exofs_i_info *oi = exofs_i(pcol->inode);
 	struct exofs_sb_info *sbi = pcol->sbi;
 	struct osd_obj_id obj;
-	struct exofs_fcb fcb;
 	void *buf = NULL;
 	u64 file_size;
 	u64 off;
@@ -381,15 +392,14 @@ static int read_exec(struct page_collect *pcol)
 	obj.partition = sbi->one_comp.obj.partition;
 	obj.id = exofs_oi_objno(oi);
 
-	/* Fetch current file size from attributes */
-	ret = exofs_get_obj_atribiute(&obj, &fcb);
-	if (ret) {
-		_unlock_pcol_pages(pcol, ret, READ);
-		pcol_free(pcol);
-		return ret;
-	}
-
-	file_size = le64_to_cpu(fcb.i_size);
+	/*
+	 * The size comes from the inode, not from a fresh read of the attribute
+	 * object. This is the read path's copy of the argument dir.c already
+	 * makes: i_size is what exofs_iget() filled from the stored fcb and what
+	 * every write path updates, so the attribute retrieve was one Key-Value
+	 * command per read to learn a number the caller was already holding.
+	 */
+	file_size = i_size_read(pcol->inode);
 	off = (u64)pcol->pg_first << PAGE_SHIFT;
 
 	/* If starting offset is beyond EOF, just finalize pages (already zeroed by caller for partials) */
@@ -1137,6 +1147,9 @@ static void __oi_init(struct exofs_i_info *oi)
 {
 	init_waitqueue_head(&oi->i_wq);
 	oi->i_flags = 0;
+	oi->i_dir_start_lookup = 0;
+	oi->i_commit_size = 0;
+	memset(oi->i_data, 0, sizeof(oi->i_data));
 }
 /*
  * Fill in an inode read from the OSD and set it up for use
@@ -1298,6 +1311,14 @@ struct inode *exofs_new_inode(struct inode *dir, umode_t mode)
 	if (!inode) {
 		return ERR_PTR(-ENOMEM);
 	}
+
+	/*
+	 * The slab constructor only runs inode_init_once(), so everything else in
+	 * exofs_i_info is whatever the previous user of this object left behind.
+	 * exofs_iget() has always initialised it; a newly created inode needs the
+	 * same, now that the attribute written for it is built from these fields.
+	 */
+	__oi_init(exofs_i(inode));
 
 	inode_init_owner(inode, dir, mode);
 	inode->i_ino = sbi->s_nextid++ + EXOFS_OBJ_OFF;
