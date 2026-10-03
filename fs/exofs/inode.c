@@ -1042,17 +1042,19 @@ static int exofs_write_end(struct file *file, struct address_space *mapping,
     inode->i_mtime = inode->i_ctime = current_time(inode);
 
     /*
-     * Persist the size and timestamps. The data is already on the device, so a
-     * failure here must not fail the copy the caller has already made: record it
-     * on the mapping for fsync() to report, and leave the inode dirty so
-     * writeback retries the attribute.
+     * The attribute is not written here. Marking the inode dirty defers it to
+     * ->write_inode, which fsync(), close() through ->flush, periodic writeback
+     * and unmount all drive: one attribute store per flush instead of one per
+     * written page, which was the single largest cost on the write path.
+     *
+     * Nothing in this mount reads a stale size or timestamp: i_size and the
+     * times updated above live on the inode, and that is what readers use. What
+     * is traded is durability of those fields between flushes. An unclean stop
+     * can lose a size update whose data is already on the device, leaving the
+     * file short -- the same bargain every filesystem makes without -o sync,
+     * and exofs has no journal to do better with.
      */
-    ret = exofs_update_inode(inode, 1);
-    if (ret) {
-        mapping_set_error(mapping, ret);
-        mark_inode_dirty(inode);
-        ret = 0;
-    }
+    mark_inode_dirty(inode);
 
 out:
     unlock_page(page);
