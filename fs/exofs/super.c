@@ -553,6 +553,26 @@ static void stats_done(struct ore_io_state *ios, void *p)
 }
 
 /* Asynchronously write the stats attribute */
+/*
+ * Record that the counters changed, without writing them.
+ *
+ * exofs_new_inode() called exofs_sbi_write_stats() on every file creation to
+ * persist s_nextid, which is a 40 byte object store per created inode. The
+ * counters are kept in memory and written once, when the filesystem is synced
+ * or unmounted -- which is also when a reader could next observe them, since
+ * mount is the only thing that reads them back.
+ *
+ * The trade is the usual one for a write-back cache: an unclean stop loses the
+ * counters since the last sync, so s_nextid can go backwards and a later mount
+ * may reuse object ids. That was already true of every id allocated after the
+ * last creation, and exofs has no journal; it is recorded here rather than
+ * papered over.
+ */
+void exofs_sbi_dirty_stats(struct exofs_sb_info *sbi)
+{
+	sbi->s_stats_dirty = true;
+}
+
 int exofs_sbi_write_stats(struct exofs_sb_info *sbi)
 {
 	int ret;
@@ -598,9 +618,14 @@ static int exofs_sync_fs(struct super_block *sb, int wait)
 	 * initiator's error completion dereferenced a NULL sense buffer in
 	 * softirq and panicked the guest.
 	 */
+	if (!sbi->s_stats_dirty)
+		return 0;
+
 	ret = exofs_sbi_write_stats(sbi);
 	if (unlikely(ret))
 		EXOFS_ERR("%s: exofs_sbi_write_stats failed ret=%d\n", __func__, ret);
+	else
+		sbi->s_stats_dirty = false;
 
 	EXOFS_DBGMSG("s_nextid=0x%llx ret=%d\n", _LLU(sbi->s_nextid), ret);
 	return ret;

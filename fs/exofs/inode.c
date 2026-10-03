@@ -1383,7 +1383,8 @@ struct inode *exofs_new_inode(struct inode *dir, umode_t mode)
 	spin_unlock(&sbi->s_next_gen_lock);
 	insert_inode_hash(inode);
 
-	exofs_sbi_write_stats(sbi); /* Make sure new sbi->s_nextid is on disk */
+	/* The new s_nextid reaches the device on the next sync or unmount. */
+	exofs_sbi_dirty_stats(sbi);
 
 	mark_inode_dirty(inode);
 
