@@ -912,8 +912,12 @@ int exofs_write_begin(struct file *file, struct address_space *mapping,
     /* For partial writes, we need to read existing data */
     loff_t i_size = i_size_read(inode);
 
-    /* If writing beyond current file size, just zero the page */
-    if (pos >= i_size) {
+    /*
+     * Skip the read only when the whole page lies past EOF. Testing pos here
+     * zeroed the bytes below it as well, so appending to a file whose page was
+     * not in the cache destroyed the data already in that page.
+     */
+    if (((loff_t)index << PAGE_SHIFT) >= i_size) {
         zero_user(page, 0, PAGE_SIZE);
         SetPageUptodate(page);
         return 0;
@@ -1353,6 +1357,15 @@ struct inode *exofs_new_inode(struct inode *dir, umode_t mode)
 		EXOFS_ERR("exofs_new_inode: exofs_set_obj_attribute failed inode=%lx ret=%d\n", inode->i_ino, ret);
 		return ERR_PTR(ret);
 	}
+
+	/*
+	 * The object exists once its attribute is stored. OBJ_CREATED used to be
+	 * set by create_done(), the completion of an asynchronous ORE create that
+	 * this Key-Value path never issues, so no inode created by this mount ever
+	 * had it. readpage_strip() takes a missing flag to mean the object is not
+	 * on the device yet and hands back a zeroed page without reading.
+	 */
+	set_obj_created(exofs_i(inode));
 	EXOFS_ERR("exofs_new_inode: create inode=%lx\n", inode->i_ino);
 
 	return inode;
