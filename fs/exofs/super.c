@@ -234,6 +234,20 @@ extern int nvme_submit_key_value_cmd(const char *dev,
 	u8 opcode, u64 key_low, u64 key_high, u8 key_length,
 	u32 offset, void *buffer, unsigned *bufflen);
 
+/*
+ * nvme_submit_key_value_cmd() reports failure as the NVMe status code, which is
+ * positive. Everything in exofs hands the result of these helpers straight back
+ * to the VFS, where a positive return from ->readpage() is read as a byte count:
+ * the read looks like it made progress without advancing the iterator, and the
+ * reader spins forever. (Observed as an unkillable md5sum, 0x287 per iteration,
+ * when a file's data object was missing.) Translate at the boundary; the status
+ * itself is already on the console from the driver.
+ */
+static int exofs_kv_errno(int ret)
+{
+	return ret > 0 ? -EIO : ret;
+}
+
 /* Attribute-aware NVMe KV helpers */
 static int nvme_kv_read(uint64_t key, bool is_attrib,
 			 void **buffer, uint32_t *length)
@@ -253,9 +267,10 @@ static int nvme_kv_read(uint64_t key, bool is_attrib,
 		return -ENOMEM;
 
 	EXOFS_DBGMSG("nvme_kv_read: key=%llx, is_attrib=%d, length=%d\n", key, is_attrib, *length);
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_retrieve,
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_retrieve,
 		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN, 0,
-		(void *)(uintptr_t)*buffer, length);
+		(void *)(uintptr_t)*buffer, length));
 
 	/* *length holds the transferred size only on a successful retrieve */
 	EXOFS_KV_TRACE("retrieve", key, is_attrib, requested,
@@ -286,9 +301,10 @@ static int nvme_kv_write(uint64_t key, bool is_attrib,
 		memcpy(data, buffer, length);
 	}
 
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_store,
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_store,
 		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN, 0,
-		(void *)(uintptr_t)data, &length);
+		(void *)(uintptr_t)data, &length));
 
 	EXOFS_KV_TRACE("store", key, is_attrib, requested, length, ret);
 
@@ -302,8 +318,9 @@ static int nvme_delete(uint64_t key)
 	char data[10] = {0};
 	uint32_t length = 0;
 	
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_delete,
-		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length);
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_delete,
+		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length));
 
 	EXOFS_KV_TRACE("delete", key, false, 0, 0, ret);
 
@@ -317,8 +334,9 @@ static int nvme_obj_exists(uint64_t key)
 	char data[10] = {0};
 	uint32_t length = 0;
 
-	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_exist,
-		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length);
+	ret = exofs_kv_errno(nvme_submit_key_value_cmd("/dev/nvme0n1",
+		nvme_kv_exist,
+		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length));
 
 	EXOFS_KV_TRACE("exist", key, false, 0, length, ret);
 
@@ -331,7 +349,7 @@ static int exofs_read_kern(struct osd_obj_id *obj, void **p, unsigned length)
 	int r = nvme_kv_read(obj->id, false, p, &length);
 	if (r) {
 		EXOFS_DBGMSG("%s: nvme_read failed.\n", __func__);
-		return -1;
+		return r;
 	}
 	return 0;
 }
@@ -549,52 +567,25 @@ static const struct export_operations exofs_export_ops;
  */
 static int exofs_sync_fs(struct super_block *sb, int wait)
 {
-	struct exofs_sb_info *sbi;
-	struct exofs_fscb *fscb;
-	struct ore_comp one_comp;
-	struct ore_components oc;
-	struct ore_io_state *ios;
-	int ret = -ENOMEM;
+	struct exofs_sb_info *sbi = sb->s_fs_info;
+	int ret;
 
-	fscb = kmalloc(sizeof(*fscb), GFP_KERNEL);
-	if (unlikely(!fscb))
-		return -ENOMEM;
-
-	sbi = sb->s_fs_info;
-
-	/* NOTE: We no longer dirty the super_block anywhere in exofs. The
-	 * reason we write the fscb here on unmount is so we can stay backwards
-	 * compatible with fscb->s_version == 1. (What we are not compatible
-	 * with is if a new version FS crashed and then we try to mount an old
-	 * version). Otherwise the exofs_fscb is read-only from mkfs time. All
-	 * the writeable info is set in exofs_sbi_write_stats() above.
+	/*
+	 * Persist the counters through the Key-Value store, which is where
+	 * exofs_fill_super() reads the fscb back from.
+	 *
+	 * This used to write the fscb over ORE to the OSD target instead. Nothing
+	 * in this fork reads that copy, and the target rejected the write on every
+	 * call (ILLEGAL REQUEST, INVALID FIELD IN CDB). The rejection is not
+	 * harmless: under a workload that syncs repeatedly, the SCSI-OSD
+	 * initiator's error completion dereferenced a NULL sense buffer in
+	 * softirq and panicked the guest.
 	 */
-
-	exofs_init_comps(&oc, &one_comp, sbi, EXOFS_SUPER_ID);
-
-	ret = ore_get_io_state(&sbi->layout, &oc, &ios);
+	ret = exofs_sbi_write_stats(sbi);
 	if (unlikely(ret))
-		goto out;
+		EXOFS_ERR("%s: exofs_sbi_write_stats failed ret=%d\n", __func__, ret);
 
-	ios->length = offsetof(struct exofs_fscb, s_dev_table_oid);
-	memset(fscb, 0, ios->length);
-	fscb->s_nextid = cpu_to_le64(sbi->s_nextid);
-	fscb->s_numfiles = cpu_to_le64(sbi->s_numfiles);
-	fscb->s_magic = cpu_to_le16(sb->s_magic);
-	fscb->s_newfs = 0;
-	fscb->s_version = EXOFS_FSCB_VER;
-
-	ios->offset = 0;
-	ios->kern_buff = fscb;
-
-	ret = ore_write(ios);
-	if (unlikely(ret))
-		EXOFS_ERR("%s: ore_write failed.\n", __func__);
-
-out:
 	EXOFS_DBGMSG("s_nextid=0x%llx ret=%d\n", _LLU(sbi->s_nextid), ret);
-	ore_put_io_state(ios);
-	kfree(fscb);
 	return ret;
 }
 
