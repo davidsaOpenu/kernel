@@ -11,3 +11,17 @@ config EXOFS_DEBUG
 	depends on EXOFS_FS
 	help
 	  This option enables EXOFS debug prints.
+
+config EXOFS_KV_TRACE
+	bool "Trace NVMe Key-Value object accesses"
+	depends on EXOFS_FS && TRACING
+	help
+	  Emit one ftrace record per NVMe Key-Value command issued by exofs
+	  (retrieve, store, delete, exist), tagged with the object id, the
+	  attribute flag and the transferred length.
+
+	  Used to build the exofs object inventory. Records land in the ftrace
+	  ring buffer rather than the console, so enabling this does not add
+	  serial latency to the paths being measured.
+
+	  If unsure, say N.

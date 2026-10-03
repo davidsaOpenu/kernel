@@ -53,6 +53,25 @@
 /* u64 has problems with printk this will cast it to unsigned long long */
 #define _LLU(x) (unsigned long long)(x)
 
+/*
+ * One ftrace record per NVMe Key-Value command, for the object inventory.
+ *
+ * Emit this *after* the command completes: for a retrieve the device reports
+ * the length it actually transferred, which is the stored object's size. The
+ * caller's requested length is only an upper bound, so both are recorded.
+ */
+#ifdef CONFIG_EXOFS_KV_TRACE
+#define EXOFS_KV_TRACE(op, key, attr, req, len, ret)			\
+	trace_printk("exofs_kv op=%s key=0x%llx attr=%d req=%u len=%u ret=%d\n", \
+		     (op), _LLU(key), (attr) ? 1 : 0,			\
+		     (unsigned)(req), (unsigned)(len), (ret))
+#else
+#define EXOFS_KV_TRACE(op, key, attr, req, len, ret)			\
+	do { if (0) printk("%s 0x%llx %d %u %u %d\n",			\
+			   (op), _LLU(key), (attr) ? 1 : 0,		\
+			   (unsigned)(req), (unsigned)(len), (ret)); } while (0)
+#endif
+
 struct exofs_dev {
 	struct ore_dev ored;
 	unsigned did;

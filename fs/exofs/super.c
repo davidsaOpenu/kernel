@@ -238,12 +238,15 @@ extern int nvme_submit_key_value_cmd(const char *dev,
 static int nvme_kv_read(uint64_t key, bool is_attrib,
 			 void **buffer, uint32_t *length)
 {
+	uint32_t requested;
 	int ret;
 
 	if (!buffer || !length) {
 		pr_err("Invalid null pointer.\n");
 		return -EINVAL;
 	}
+
+	requested = *length;
 
 	*buffer = kzalloc(*length, GFP_KERNEL);
 	if (!*buffer)
@@ -253,6 +256,11 @@ static int nvme_kv_read(uint64_t key, bool is_attrib,
 	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_retrieve,
 		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN, 0,
 		(void *)(uintptr_t)*buffer, length);
+
+	/* *length holds the transferred size only on a successful retrieve */
+	EXOFS_KV_TRACE("retrieve", key, is_attrib, requested,
+		       ret ? 0 : *length, ret);
+
 	if (ret) {
 		kfree(*buffer);
 		*buffer = NULL;
@@ -265,6 +273,7 @@ static int nvme_kv_write(uint64_t key, bool is_attrib,
 		  const void *buffer, uint32_t length)
 {
 	void *data = NULL;
+	uint32_t requested = length;
 	int ret;
 
 	if (length && !buffer)
@@ -280,6 +289,9 @@ static int nvme_kv_write(uint64_t key, bool is_attrib,
 	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_store,
 		key | (is_attrib ? NVME_ATTR_KEY_HIGH : 0), 0, NVME_OBJ_ID_MAXLEN, 0,
 		(void *)(uintptr_t)data, &length);
+
+	EXOFS_KV_TRACE("store", key, is_attrib, requested, length, ret);
+
 	kfree(data);
 	return ret;
 }
@@ -292,6 +304,9 @@ static int nvme_delete(uint64_t key)
 	
 	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_delete,
 		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length);
+
+	EXOFS_KV_TRACE("delete", key, false, 0, 0, ret);
+
 	return ret;
 }
 
@@ -304,6 +319,9 @@ static int nvme_obj_exists(uint64_t key)
 
 	ret = nvme_submit_key_value_cmd("/dev/nvme0n1", nvme_kv_exist,
 		key, 0, NVME_OBJ_ID_MAXLEN, 0, data, &length);
+
+	EXOFS_KV_TRACE("exist", key, false, 0, length, ret);
+
 	return ret;
 }
 
