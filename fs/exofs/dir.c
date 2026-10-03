@@ -36,6 +36,81 @@
 #include "exofs.h"
 
 /*
+ * Put a directory object into the inode's pages, marking them up to date.
+ * Returns 0 once the mapping holds len bytes, or -EAGAIN if a page could not be
+ * grabbed, in which case the caller drops the mapping rather than leave part of
+ * the object staged.
+ */
+static int exofs_dir_stage(struct address_space *mapping, void *buf, size_t len)
+{
+	unsigned long n, npages = DIV_ROUND_UP(len, PAGE_SIZE);
+
+	for (n = 0; n < npages; n++) {
+		size_t chunk = min_t(size_t, len - (n << PAGE_SHIFT), PAGE_SIZE);
+		struct page *page = grab_cache_page(mapping, n);
+		void *kaddr;
+
+		if (!page)
+			return -EAGAIN;
+
+		kaddr = kmap_atomic(page);
+		memcpy(kaddr, (char *)buf + (n << PAGE_SHIFT), chunk);
+		if (chunk < PAGE_SIZE)
+			memset((char *)kaddr + chunk, 0, PAGE_SIZE - chunk);
+		kunmap_atomic(kaddr);
+
+		SetPageUptodate(page);
+		unlock_page(page);
+		put_page(page);
+	}
+
+	/* A directory that shrank must not keep pages past its new end. */
+	truncate_inode_pages(mapping, (loff_t)npages << PAGE_SHIFT);
+	return 0;
+}
+
+/*
+ * Fill the mapping from a single device read when any page is missing.
+ *
+ * Without this, the loop in exofs_dir_read() faults the pages one at a time
+ * through ->readpage, and read_exec() fetches from byte zero up to the page it
+ * wants: an n-page directory read cold costs n retrieves and moves n(n+1)/2
+ * pages. One retrieve of the whole object costs n pages, once.
+ */
+static void exofs_dir_warm(struct inode *dir, size_t len)
+{
+	struct address_space *mapping = dir->i_mapping;
+	unsigned long n, npages = DIV_ROUND_UP(len, PAGE_SIZE);
+	struct exofs_sb_info *sbi = dir->i_sb->s_fs_info;
+	struct osd_obj_id obj;
+	void *whole = NULL;
+	bool missing = false;
+
+	if (npages < 2)
+		return;		/* one page is one retrieve either way */
+
+	for (n = 0; n < npages && !missing; n++) {
+		struct page *page = find_get_page(mapping, n);
+
+		if (page)
+			put_page(page);
+		else
+			missing = true;
+	}
+	if (!missing)
+		return;
+
+	obj.partition = sbi->one_comp.obj.partition;
+	obj.id = dir->i_ino;
+	if (exofs_get_obj_data(&obj, &whole, (unsigned)len))
+		return;		/* fall back to the per-page path */
+
+	if (exofs_dir_stage(mapping, whole, len))
+		invalidate_inode_pages2(mapping);
+	kfree(whole);
+}
+
+/*
  * Directory contents through the page cache.
  *
  * Every scan below wants the whole directory object as one flat buffer, and
@@ -65,6 +140,8 @@ static int exofs_dir_read(struct inode *dir, void **bufp, size_t len)
 	if (!buf)
 		return -ENOMEM;
 
+	exofs_dir_warm(dir, len);
+
 	for (n = 0; n < npages; n++) {
 		size_t chunk = min_t(size_t, len - (n << PAGE_SHIFT), PAGE_SIZE);
 		struct page *page = read_mapping_page(mapping, n, NULL);
@@ -92,7 +169,6 @@ static int exofs_dir_write(struct inode *dir, struct osd_obj_id *obj,
 			   void *buf, size_t len)
 {
 	struct address_space *mapping = dir->i_mapping;
-	unsigned long n, npages = DIV_ROUND_UP(len, PAGE_SIZE);
 	int err;
 
 	err = exofs_set_obj_data(dir, obj, buf, (unsigned)len);
@@ -102,30 +178,11 @@ static int exofs_dir_write(struct inode *dir, struct osd_obj_id *obj,
 		return err;
 	}
 
-	for (n = 0; n < npages; n++) {
-		size_t chunk = min_t(size_t, len - (n << PAGE_SHIFT), PAGE_SIZE);
-		struct page *page = grab_cache_page(mapping, n);
-		void *kaddr;
-
-		if (!page) {
-			/* The store succeeded; only the staging is cold. */
-			invalidate_inode_pages2(mapping);
-			return 0;
-		}
-
-		kaddr = kmap_atomic(page);
-		memcpy(kaddr, (char *)buf + (n << PAGE_SHIFT), chunk);
-		if (chunk < PAGE_SIZE)
-			memset((char *)kaddr + chunk, 0, PAGE_SIZE - chunk);
-		kunmap_atomic(kaddr);
-
-		SetPageUptodate(page);
-		unlock_page(page);
-		put_page(page);
+	if (exofs_dir_stage(mapping, buf, len)) {
+		/* The store succeeded; only the staging is cold. */
+		invalidate_inode_pages2(mapping);
 	}
 
-	/* A directory that shrank must not keep pages past its new end. */
-	truncate_inode_pages(mapping, (loff_t)npages << PAGE_SHIFT);
 	return 0;
 }
 
