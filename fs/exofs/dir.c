@@ -241,7 +241,6 @@ static int exofs_readdir(struct file *file, struct dir_context *ctx)
 	bool need_revalidate = !inode_eq_iversion(inode, file->f_version);
     struct exofs_i_info* oi_dir = exofs_i(inode);
     struct osd_obj_id obj;
-    struct exofs_fcb fcb;
     void *buf = NULL;
     size_t buf_len = 0;
     int err = 0;
@@ -250,14 +249,8 @@ static int exofs_readdir(struct file *file, struct dir_context *ctx)
 	obj.id = inode->i_ino;
 	EXOFS_ERR("exofs_readdir: dir ino=%lx, obj.id=0x%llx, partition=0x%llx\n", inode->i_ino, obj.id, obj.partition);
 
-	/* Read directory attributes for current size */
-	err = exofs_get_obj_atribiute(&obj, &fcb);
-	if (err) {
-		EXOFS_ERR("exofs_readdir: exofs_get_obj_atribiute failed err=%d\n", err);
-		return err;
-	}
-
-	buf_len = (size_t)le64_to_cpu(fcb.i_size);
+	/* Size is maintained in the inode; no need to re-read the attribute */
+	buf_len = (size_t)i_size_read(inode);
 	EXOFS_ERR("exofs_readdir: current dir size=%zu\n", buf_len);
 
     if (buf_len) {
@@ -361,7 +354,6 @@ struct exofs_dir_entry *exofs_find_entry(struct inode *dir,
 	struct exofs_i_info *oi_dir = exofs_i(dir);
 	struct exofs_dir_entry *de;
 	struct osd_obj_id obj;
-	struct exofs_fcb fcb;
 	char *buf = NULL;
 	size_t buf_len;
 	char *kaddr;
@@ -378,14 +370,8 @@ struct exofs_dir_entry *exofs_find_entry(struct inode *dir,
     EXOFS_ERR("exofs_find_entry: searching for '%.*s' in dir ino=%lx\n",
               namelen, name, dir->i_ino);
 
-    // Read directory attributes for current size
-    err = exofs_get_obj_atribiute(&obj, &fcb);
-    if (err) {
-        EXOFS_ERR("exofs_find_entry: exofs_get_obj_atribiute failed err=%d\n", err);
-        return NULL;
-    }
-
-    buf_len = (size_t)le64_to_cpu(fcb.i_size);
+    // Size is maintained in the inode; no need to re-read the attribute
+    buf_len = (size_t)i_size_read(dir);
     if (!buf_len) {
         EXOFS_ERR("exofs_find_entry: directory is empty\n");
         return NULL;
@@ -451,7 +437,6 @@ struct exofs_dir_entry *exofs_dotdot(struct inode *dir,
 {
     struct exofs_i_info *oi_dir = exofs_i(dir);
     struct osd_obj_id obj;
-    struct exofs_fcb fcb;
     char *buf = NULL;
     size_t buf_len;
     struct exofs_dir_entry *de = NULL;
@@ -467,14 +452,8 @@ struct exofs_dir_entry *exofs_dotdot(struct inode *dir,
 
     EXOFS_ERR("exofs_dotdot: getting '..' for dir ino=%lx\n", dir->i_ino);
 
-    // Read directory attributes
-    err = exofs_get_obj_atribiute(&obj, &fcb);
-    if (err) {
-        EXOFS_ERR("exofs_dotdot: exofs_get_obj_atribiute failed err=%d\n", err);
-        return NULL;
-    }
-
-    buf_len = (size_t)le64_to_cpu(fcb.i_size);
+    // Size is maintained in the inode; no need to re-read the attribute
+    buf_len = (size_t)i_size_read(dir);
     if (!buf_len) {
         EXOFS_ERR("exofs_dotdot: directory is empty\n");
         return NULL;
@@ -555,7 +534,6 @@ static ino_t exofs_inode_by_name_nvme(struct inode *dir, const unsigned char *na
 {
 	struct exofs_sb_info *sbi = dir->i_sb->s_fs_info;
 	struct osd_obj_id obj;
-	struct exofs_fcb fcb;
 	void *buf = NULL;
 	size_t size;
 	size_t off = 0;
@@ -567,10 +545,7 @@ static ino_t exofs_inode_by_name_nvme(struct inode *dir, const unsigned char *na
 	if (!obj.id)
 		return 0;
 
-	if (exofs_get_obj_atribiute(&obj, &fcb))
-		return 0;
-
-	size = (size_t)le64_to_cpu(fcb.i_size);
+	size = (size_t)i_size_read(dir);
 	if (!size)
 		return 0;
 	if (exofs_get_obj_data(&obj, (void**)(&buf), (unsigned)size))
@@ -670,7 +645,7 @@ int exofs_set_link(struct inode *dir,
              de->name_len, de->name, le64_to_cpu(de->inode_no), de->file_type);
 
     // Write modified directory back to storage
-    err = exofs_set_obj_data(&obj, buf, (unsigned)buf_len);
+    err = exofs_set_obj_data(dir, &obj, buf, (unsigned)buf_len);
     if (err) {
         EXOFS_ERR("exofs_set_link: exofs_set_obj_data failed err=%d\n", err);
         return err;
@@ -695,7 +670,6 @@ int exofs_add_link(struct dentry *dentry, struct inode *inode)
 	struct exofs_dir_entry *de;
 	struct exofs_i_info *oi_dir = exofs_i(dir);
 	struct osd_obj_id obj;
-	struct exofs_fcb fcb;
 	void *buf = NULL;
 	size_t buf_len = 0;
 	size_t new_len;
@@ -710,14 +684,8 @@ int exofs_add_link(struct dentry *dentry, struct inode *inode)
 	EXOFS_ERR("exofs_add_link: dir ino=%lx, obj.id=0x%llx, partition=0x%llx\n",
 		dir->i_ino, obj.id, obj.partition);
 
-	/* Read directory attributes for current size */
-	err = exofs_get_obj_atribiute(&obj, &fcb);
-	if (err) {
-		EXOFS_ERR("exofs_add_link: exofs_get_obj_atribiute failed err=%d\n", err);
-		return err;
-	}
-
-	buf_len = (size_t)le64_to_cpu(fcb.i_size);
+	/* Size is maintained in the inode; no need to re-read the attribute */
+	buf_len = (size_t)i_size_read(dir);
 	EXOFS_ERR("exofs_add_link: current dir size=%zu chunk_size=%u\n", buf_len, chunk_size);
 
 	if (buf_len) {
@@ -862,7 +830,7 @@ write_back:
 	/* Persist directory data; helper updates attribute size */
 	new_len = buf_len;
 	EXOFS_ERR("exofs_add_link: writing back new_len=%zu\n", new_len);
-	err = exofs_set_obj_data(&obj, buf, (unsigned)new_len);
+	err = exofs_set_obj_data(dir, &obj, buf, (unsigned)new_len);
 	EXOFS_ERR("exofs_add_link: exofs_set_obj_data -> %d\n", err);
 	if (err)
 		goto out_free;
@@ -915,7 +883,7 @@ int exofs_delete_entry(struct exofs_dir_entry *dir,
     dir->inode_no = 0;
 
     // Write modified directory back to storage
-    err = exofs_set_obj_data(&obj, buf, (unsigned)buf_len);
+    err = exofs_set_obj_data(inode, &obj, buf, (unsigned)buf_len);
     if (err) {
         EXOFS_ERR("exofs_delete_entry: exofs_set_obj_data failed err=%d\n", err);
         return err;
@@ -981,7 +949,7 @@ int exofs_make_empty(struct inode *inode, struct inode *parent)
               le16_to_cpu(de->rec_len));
 
     // Write the directory data to NVMe KV
-    err = exofs_set_obj_data(&obj, buf, chunk_size);
+    err = exofs_set_obj_data(inode, &obj, buf, chunk_size);
     if (err) {
         EXOFS_ERR("exofs_make_empty: exofs_set_obj_data failed err=%d\n", err);
         goto fail;
@@ -1002,7 +970,6 @@ int exofs_empty_dir(struct inode *inode)
 {
     struct exofs_i_info *oi_dir = exofs_i(inode);
     struct osd_obj_id obj;
-    struct exofs_fcb fcb;
     char *buf = NULL;
     size_t buf_len;
     char *kaddr;
@@ -1017,14 +984,8 @@ int exofs_empty_dir(struct inode *inode)
 
     EXOFS_ERR("exofs_empty_dir: checking if dir ino=%lx is empty\n", inode->i_ino);
 
-    // Read directory attributes
-    err = exofs_get_obj_atribiute(&obj, &fcb);
-    if (err) {
-        EXOFS_ERR("exofs_empty_dir: exofs_get_obj_atribiute failed err=%d\n", err);
-        return 1;  // Treat error as empty (safer for unlink operations)
-    }
-
-    buf_len = (size_t)le64_to_cpu(fcb.i_size);
+    // Size is maintained in the inode; no need to re-read the attribute
+    buf_len = (size_t)i_size_read(inode);
     if (!buf_len) {
         EXOFS_ERR("exofs_empty_dir: directory size is 0, empty\n");
         return 1;  // Empty directory

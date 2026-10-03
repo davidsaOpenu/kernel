@@ -184,8 +184,10 @@ int exofs_write_begin(struct file *file, struct address_space *mapping,
 		struct page **pagep, void **fsdata);
 
 extern int exofs_get_obj_atribiute(struct osd_obj_id *obj, struct exofs_fcb *fcb);
+extern void exofs_fcb_from_inode(struct inode *inode, struct exofs_fcb *fcb);
 extern int exofs_set_obj_attribute(struct osd_obj_id *obj, void *p, unsigned length);
-extern int exofs_set_obj_data(struct osd_obj_id *obj, void *p, unsigned length);
+extern int exofs_set_obj_data(struct inode *inode, struct osd_obj_id *obj,
+			      void *p, unsigned length);
 extern int exofs_get_obj_data(struct osd_obj_id *obj, void **p, unsigned length);
 extern int exofs_delete_obj(struct osd_obj_id *obj);
 
