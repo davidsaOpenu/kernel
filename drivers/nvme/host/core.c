@@ -1225,6 +1225,16 @@ ssize_t nvme_submit_sync_kv_cmd(struct nvme_ns *ns, u8 opcode,
 
 	if (ret < 0) return ret;
 
+	/*
+	 * A positive value is an NVMe status from the device. A failed store
+	 * must not look like success (the data would be lost silently).
+	 * Retrieve and delete of a missing object also fail with a device
+	 * status, and callers rely on that reading as "no data", so for them
+	 * the result is returned as before.
+	 */
+	if (ret > 0 && opcode == nvme_kv_store)
+		return -EIO;
+
 	return result.u32;
 }
 EXPORT_SYMBOL_GPL(nvme_submit_sync_kv_cmd);
@@ -1255,7 +1265,8 @@ int nvme_submit_sync_kv_exists(struct nvme_ns* const ns, const uint64_t key)
 	const int err = nvme_submit_sync_kv_cmd(ns, nvme_kv_exist, key, 0, NVME_OBJ_ID_MAXLEN, 0, NULL, 0);
 	if (err < 0)
 		return err;
-	return 0;
+	/* the device reports a missing key in the command result */
+	return err > 0 ? -ENOENT : 0;
 }
 EXPORT_SYMBOL_GPL(nvme_submit_sync_kv_exists);
 

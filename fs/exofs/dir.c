@@ -730,7 +730,7 @@ int exofs_set_link(struct inode *dir, struct exofs_dir_entry *de,
 	void *kaddr;
 	unsigned len;
 	loff_t pos;
-	int err;
+	int err = 0;
 
 	if (!folio_test_locked(folio))
 		return -EINVAL;

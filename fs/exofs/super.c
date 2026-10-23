@@ -84,9 +84,7 @@ static void destroy_inodecache(void)
 
 static int exofs_show_options(struct seq_file *seq, struct dentry *root)
 {
-	struct super_block *sb = root->d_sb;
-	struct exofs_sb_info *__maybe_unused sbi = EXOFS_SB(sb);
-	seq_puts(seq, "TODO\n");
+	/* no mount options yet; anything printed here ends up in /proc/mounts */
 	return 0;
 }
 

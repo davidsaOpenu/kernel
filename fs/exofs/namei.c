@@ -202,6 +202,9 @@ static struct dentry* exofs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
 
+	/* a new directory has two links: its entry in dir and its own "." */
+	inc_nlink(inode);
+
 	inode->i_op = &exofs_dir_inode_operations;
 	inode->i_fop = &exofs_dir_operations;
 	inode->i_mapping->a_ops = &exofs_aops;
@@ -296,8 +299,9 @@ static int exofs_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 	inode->i_mapping->a_ops = &exofs_aops;
 
 	d_tmpfile(file, inode);
+	mark_inode_dirty(inode);
 
-	return 0;
+	return finish_open_simple(file, 0);
 }
 
 static int exofs_rename(struct mnt_idmap *idmap,
@@ -311,6 +315,9 @@ static int exofs_rename(struct mnt_idmap *idmap,
 	struct inode *target = d_inode(new_dentry);
 	struct exofs_dir_lookup old_lookup;
 	struct exofs_dir_lookup new_lookup;
+	struct exofs_dir_lookup dotdot;
+	bool is_dir = S_ISDIR(inode->i_mode);
+	bool move_dotdot = is_dir && old_dir != new_dir;
 	int err;
 
 	if (flags & ~RENAME_NOREPLACE)
@@ -333,10 +340,24 @@ static int exofs_rename(struct mnt_idmap *idmap,
 		goto out_old;
 	}
 
+	/* A directory moved to another parent needs its ".." updated. */
+	if (move_dotdot) {
+		err = exofs_find_entry(inode, "..", 2, &dotdot);
+		if (err)
+			goto out_old;
+	}
+
 	if (target) {
 		if (flags & RENAME_NOREPLACE) {
 			err = -EEXIST;
-			goto out_old;
+			goto out_dotdot;
+		}
+
+		/* VFS makes sure both are directories or both are not. */
+		if (is_dir) {
+			err = exofs_empty_dir(target);
+			if (err)
+				goto out_dotdot;
 		}
 
 		err = exofs_find_entry(new_dir,
@@ -344,29 +365,56 @@ static int exofs_rename(struct mnt_idmap *idmap,
 				       new_dentry->d_name.len,
 				       &new_lookup);
 		if (err)
-			goto out_old;
+			goto out_dotdot;
 
+		/* exofs_set_link() needs the folio locked */
+		folio_lock(new_lookup.folio);
 		err = exofs_set_link(new_dir, new_lookup.de,
 				     new_lookup.folio, inode);
+		folio_unlock(new_lookup.folio);
 
 		folio_release_kmap(new_lookup.folio, new_lookup.kaddr);
 
 		if (err)
-			goto out_old;
+			goto out_dotdot;
 
 		/*
-		 * The replaced inode loses its directory link.
+		 * The replaced inode loses its directory entry; a replaced
+		 * (empty) directory also loses the link from its own ".".
 		 */
+		inode_set_ctime_current(target);
+		if (is_dir)
+			drop_nlink(target);
 		drop_nlink(target);
+		mark_inode_dirty(target);
 	} else {
 		err = exofs_add_link(new_dentry, inode);
 		if (err)
-			goto out_old;
+			goto out_dotdot;
+
+		/* the moved directory's ".." now links to new_dir */
+		if (is_dir) {
+			inc_nlink(new_dir);
+			mark_inode_dirty(new_dir);
+		}
 	}
 
 	err = exofs_delete_entry(old_dir, old_dentry);
 	if (err)
-		goto out_old;
+		goto out_dotdot;
+
+	if (is_dir) {
+		if (move_dotdot) {
+			folio_lock(dotdot.folio);
+			err = exofs_set_link(inode, dotdot.de, dotdot.folio, new_dir);
+			folio_unlock(dotdot.folio);
+			if (err)
+				goto out_dotdot;
+		}
+		/* old_dir lost the link from the moved directory's ".." */
+		drop_nlink(old_dir);
+		mark_inode_dirty(old_dir);
+	}
 
 	/*
 	 * The inode's ctime changes because its directory entry
@@ -375,6 +423,9 @@ static int exofs_rename(struct mnt_idmap *idmap,
 	inode_set_ctime_current(inode);
 	mark_inode_dirty(inode);
 
+out_dotdot:
+	if (move_dotdot)
+		folio_release_kmap(dotdot.folio, dotdot.kaddr);
 out_old:
 	folio_release_kmap(old_lookup.folio, old_lookup.kaddr);
 
