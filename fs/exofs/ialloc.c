@@ -19,6 +19,11 @@ struct inode *exofs_new_inode(struct inode *dir, umode_t mode)
 		return ERR_PTR(-ENOMEM);
 	
 	ei = EXOFS_I(inode);
+	/*
+	 * The inode cache does not clear i_data: without this a slow symlink
+	 * would store stale bytes and be read back as a fast symlink.
+	 */
+	memset(ei->i_data, 0, sizeof(ei->i_data));
 	spin_lock(&EXOFS_SB(sb)->lock);
 	inode->i_ino = EXOFS_OBJ_OFF + (EXOFS_SB(sb)->nextid++);
 	EXOFS_SB(sb)->numfiles++;

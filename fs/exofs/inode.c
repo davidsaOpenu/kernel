@@ -16,6 +16,7 @@
 #include <linux/iomap.h>
 #include <linux/namei.h>
 #include <linux/uio.h>
+#include <linux/slab.h>
 #include "exofs.h"
 
 struct inode *exofs_iget(struct super_block *const sb, const unsigned long ino)
@@ -263,14 +264,17 @@ static int exofs_write_begin(const struct kiocb *iocb,
 	ret = nvme_submit_sync_kv_read(EXOFS_SB(inode->i_sb)->ns,
 				       exofs_nvme_data(inode->i_ino),
 				       folio_address(folio), read_len, f_pos);
-	if (ret)
+	/* the read returns the number of bytes read, only < 0 is an error */
+	if (ret < 0)
 		goto error;
 
 	/*
-	 * The rest of the folio is beyond EOF and must read as zero.
+	 * Whatever the object did not return (short object) and the rest of
+	 * the folio beyond EOF must read as zero.
 	 */
-	if (read_len < folio_size(folio))
-		folio_zero_range(folio, read_len, folio_size(folio) - read_len);
+	if (ret < folio_size(folio))
+		folio_zero_range(folio, ret, folio_size(folio) - ret);
+	ret = 0;
 
 	folio_mark_uptodate(folio);
 
@@ -388,6 +392,44 @@ int exofs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	return 0;
 }
 
+/*
+ * The KV store cannot shorten an object, so after a truncate the data past
+ * the new size is cleared instead: when the file grows again it must read
+ * back as zeros, not as the old contents. Truncating to 0 drops the data
+ * object altogether.
+ */
+static int exofs_truncate_data(struct inode *inode, loff_t from, loff_t to)
+{
+	struct nvme_ns *ns = EXOFS_SB(inode->i_sb)->ns;
+	const uint64_t key = exofs_nvme_data(inode->i_ino);
+	void *zeros;
+	ssize_t ret;
+	int err = 0;
+
+	if (from == 0) {
+		err = nvme_submit_sync_kv_delete(ns, key);
+		return err == -ENOENT ? 0 : err;
+	}
+
+	zeros = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!zeros)
+		return -ENOMEM;
+
+	while (from < to) {
+		unsigned len = min_t(loff_t, PAGE_SIZE - offset_in_page(from), to - from);
+
+		ret = nvme_submit_sync_kv_write(ns, key, zeros, len, from);
+		if (ret < 0) {
+			err = ret;
+			break;
+		}
+		from += len;
+	}
+
+	kfree(zeros);
+	return err;
+}
+
 int exofs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		  struct iattr *attr)
 {
@@ -399,12 +441,18 @@ int exofs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		return error;
 
 	if (attr->ia_valid & ATTR_SIZE) {
+		loff_t oldsize = i_size_read(inode);
+
 		error = inode_newsize_ok(inode, attr->ia_size);
 		if (error)
 			return error;
 		truncate_setsize(inode, attr->ia_size);
 
-		//TODO truncate the data in the backing KV store if the new size is smaller than the old size
+		if (attr->ia_size < oldsize) {
+			error = exofs_truncate_data(inode, attr->ia_size, oldsize);
+			if (error)
+				return error;
+		}
 	}
 
 	setattr_copy(idmap, inode, attr);
